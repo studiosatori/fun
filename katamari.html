@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Rollup — a Katamari-like</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #87ceeb; font-family: -apple-system, system-ui, sans-serif; }
+  #ui {
+    position: fixed; top: 16px; left: 16px; color: #fff; text-shadow: 0 2px 4px rgba(0,0,0,.4);
+    pointer-events: none; user-select: none;
+  }
+  #size { font-size: 34px; font-weight: 800; letter-spacing: .5px; }
+  #count { font-size: 15px; opacity: .9; margin-top: 2px; }
+  #hint {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
+    color: #fff; text-shadow: 0 2px 4px rgba(0,0,0,.4); font-size: 14px; opacity: .85;
+    pointer-events: none; user-select: none; text-align: center;
+  }
+  #toast {
+    position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%) scale(.5);
+    color: #fff; font-size: 40px; font-weight: 800; text-shadow: 0 4px 12px rgba(0,0,0,.5);
+    opacity: 0; transition: opacity .25s, transform .25s; pointer-events: none; user-select: none;
+  }
+  #toast.show { opacity: 1; transform: translate(-50%,-50%) scale(1); }
+</style>
+</head>
+<body>
+<div id="ui">
+  <div id="size">Ø 0.50 m</div>
+  <div id="count">picked up 0 things</div>
+</div>
+<div id="hint">WASD / arrows to roll · roll over room items to absorb them · space to jump · big stuff bounces you off until you grow</div>
+<div id="toast"></div>
+
+<script type="importmap">
+{ "imports": { "three": "https://unpkg.com/three@0.160.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// ---------- Scene ----------
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87ceeb);
+scene.fog = new THREE.Fog(0x87ceeb, 60, 200);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth/innerHeight, 0.1, 500);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+// ---------- Lights ----------
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556b2f, 0.85));
+const sun = new THREE.DirectionalLight(0xfff2cc, 1.1);
+sun.position.set(30, 50, 20);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.near = 1; sun.shadow.camera.far = 200;
+const sc = sun.shadow.camera;
+sc.left = -80; sc.right = 80; sc.top = 80; sc.bottom = -80;
+scene.add(sun);
+
+// ---------- Ground ----------
+const WORLD = 120;
+const groundMat = new THREE.MeshStandardMaterial({ color: 0x7ec850 });
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(WORLD*2, WORLD*2), groundMat);
+ground.rotation.x = -Math.PI/2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// faint grid so motion reads clearly
+const grid = new THREE.GridHelper(WORLD*2, 80, 0x5fa83c, 0x6cb845);
+grid.material.opacity = 0.35; grid.material.transparent = true;
+scene.add(grid);
+
+// ---------- The Katamari (ball) ----------
+const ballPivot = new THREE.Group();   // moves + we attach absorbed items here
+scene.add(ballPivot);
+
+let radius = 0.5;
+// rocky core: low-poly, flat-shaded grey stone
+const core = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(1, 1),
+  new THREE.MeshStandardMaterial({ color: 0x8c8c83, roughness: 0.95, metalness: 0.0, flatShading: true })
+);
+core.castShadow = true;
+ballPivot.add(core);
+
+// a little face so the rock has character (it tumbles along as you roll)
+const face = new THREE.Group();
+const eyeWhiteMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4 });
+const eyeBlackMat = new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.4 });
+const mouthMat    = new THREE.MeshStandardMaterial({ color: 0x2a1712, roughness: 0.6 });
+for (const sx of [-1, 1]){
+  const white = new THREE.Mesh(new THREE.SphereGeometry(0.17, 16, 12), eyeWhiteMat);
+  white.position.set(0.27*sx, 0.24, 0.90);
+  const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.08, 12, 10), eyeBlackMat);
+  pupil.position.set(0.29*sx, 0.22, 1.02);
+  // little eyebrow for a determined look
+  const brow = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.05, 0.05), eyeBlackMat);
+  brow.position.set(0.27*sx, 0.45, 0.95);
+  brow.rotation.z = -0.25*sx;
+  face.add(white, pupil, brow);
+}
+const mouth = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.045, 8, 16, Math.PI), mouthMat);
+mouth.position.set(0, -0.10, 0.95);
+mouth.rotation.z = Math.PI;   // arc opening up -> a smile
+face.add(mouth);
+core.add(face);              // child of core, so it scales + rolls with the rock
+
+function updateBallScale(){ core.scale.setScalar(radius); }   // face is a child of core, scales too
+updateBallScale();
+
+// ---------- Themed room objects ----------
+const junk = [];
+const palette = [0xe74c3c,0xe67e22,0xf1c40f,0x2ecc71,0x3498db,0x9b59b6,0x1abc9c,0xff7f9b,0xffffff,0x34495e];
+function rnd(a,b){ return a + Math.random()*(b-a); }
+function pick(arr){ return arr[Math.floor(Math.random()*arr.length)]; }
+function mat(c, opts={}){ return new THREE.MeshStandardMaterial({ color: c, roughness: 0.75, ...opts }); }
+const WOOD = 0x9b6b3f, DARKWOOD = 0x6e4a28, METAL = 0x9aa3ad, FABRIC = 0x556677;
+
+// each builder returns { group, half (vertical half-height), pick (gameplay radius) }
+function bMesh(geo, m){ const x = new THREE.Mesh(geo, m); x.castShadow = true; x.receiveShadow = true; return x; }
+
+const builders = {
+  book(s){ const g = new THREE.Group();
+    const b = bMesh(new THREE.BoxGeometry(s, s*0.22, s*0.72), mat(pick(palette)));
+    const pages = bMesh(new THREE.BoxGeometry(s*0.94, s*0.16, s*0.64), mat(0xfafafa)); pages.position.y = s*0.02;
+    g.add(b, pages); return { group:g, half:s*0.13, pick:s*0.42 }; },
+  mug(s){ const g = new THREE.Group(); const c = pick([0xffffff,0xe74c3c,0x3498db,0x2ecc71]);
+    g.add(bMesh(new THREE.CylinderGeometry(s*0.34, s*0.3, s*0.62, 18), mat(c)));
+    const h = bMesh(new THREE.TorusGeometry(s*0.18, s*0.05, 8, 14), mat(c)); h.position.set(s*0.34, 0, 0); g.add(h);
+    return { group:g, half:s*0.31, pick:s*0.4 }; },
+  pencil(s){ const g = new THREE.Group();
+    const body = bMesh(new THREE.CylinderGeometry(s*0.05, s*0.05, s*1.1, 6), mat(0xf1c40f)); body.rotation.z = Math.PI/2;
+    const tip = bMesh(new THREE.ConeGeometry(s*0.05, s*0.18, 6), mat(0xdeb887)); tip.rotation.z = -Math.PI/2; tip.position.x = s*0.64;
+    g.add(body, tip); return { group:g, half:s*0.05, pick:s*0.32 }; },
+  apple(s){ const g = new THREE.Group();
+    g.add(bMesh(new THREE.SphereGeometry(s*0.4, 16, 12), mat(pick([0xe74c3c,0x2ecc71]))));
+    const st = bMesh(new THREE.CylinderGeometry(s*0.03, s*0.03, s*0.2, 5), mat(DARKWOOD)); st.position.y = s*0.42; g.add(st);
+    return { group:g, half:s*0.4, pick:s*0.4 }; },
+  toy(s){ const g = new THREE.Group();
+    g.add(bMesh(new THREE.SphereGeometry(s*0.5, 18, 14), mat(pick([0xff7f9b,0xf1c40f,0x1abc9c,0x9b59b6]), {roughness:0.3})));
+    return { group:g, half:s*0.5, pick:s*0.5 }; },
+  plant(s){ const g = new THREE.Group();
+    const pot = bMesh(new THREE.CylinderGeometry(s*0.34, s*0.26, s*0.5, 14), mat(0xc0612f)); pot.position.y = -s*0.45; g.add(pot);
+    for (let i=0;i<4;i++){ const f = bMesh(new THREE.SphereGeometry(s*rnd(0.28,0.4), 10, 8), mat(pick([0x2e8b3c,0x37a04a,0x2ecc71])));
+      f.position.set(rnd(-0.2,0.2)*s, rnd(-0.1,0.3)*s, rnd(-0.2,0.2)*s); g.add(f); }
+    return { group:g, half:s*0.7, pick:s*0.55 }; },
+  box(s){ const g = new THREE.Group();
+    g.add(bMesh(new THREE.BoxGeometry(s, s*0.85, s), mat(0xcb9b6b)));
+    return { group:g, half:s*0.42, pick:s*0.55 }; },
+  lamp(s){ const g = new THREE.Group();
+    const base = bMesh(new THREE.CylinderGeometry(s*0.35, s*0.4, s*0.12, 16), mat(METAL, {metalness:0.5,roughness:0.4})); base.position.y = -s*0.85; g.add(base);
+    const pole = bMesh(new THREE.CylinderGeometry(s*0.05, s*0.05, s*1.5, 8), mat(METAL, {metalness:0.5,roughness:0.4})); pole.position.y = -s*0.1; g.add(pole);
+    const shade = bMesh(new THREE.ConeGeometry(s*0.5, s*0.5, 18, 1, true), mat(0xfff2cc, {emissive:0xffcc66, emissiveIntensity:0.7, side:THREE.DoubleSide})); shade.position.y = s*0.78; g.add(shade);
+    g.add(new THREE.PointLight(0xffd27f, 0.6, s*6, 1.5));
+    return { group:g, half:s*0.95, pick:s*0.55 }; },
+  chair(s){ const g = new THREE.Group(); const wm = mat(WOOD);
+    const seat = bMesh(new THREE.BoxGeometry(s*0.9, s*0.1, s*0.9), wm); seat.position.y = 0; g.add(seat);
+    const back = bMesh(new THREE.BoxGeometry(s*0.9, s*0.95, s*0.1), wm); back.position.set(0, s*0.5, -s*0.4); g.add(back);
+    for (const [x,z] of [[-0.4,-0.4],[0.4,-0.4],[-0.4,0.4],[0.4,0.4]]){
+      const leg = bMesh(new THREE.BoxGeometry(s*0.1, s*0.9, s*0.1), wm); leg.position.set(x*s, -s*0.5, z*s); g.add(leg); }
+    return { group:g, half:s*0.95, pick:s*0.6 }; },
+  stool(s){ const g = new THREE.Group(); const wm = mat(DARKWOOD);
+    const top = bMesh(new THREE.CylinderGeometry(s*0.5, s*0.5, s*0.12, 16), wm); g.add(top);
+    for (let i=0;i<3;i++){ const a = i/3*Math.PI*2; const leg = bMesh(new THREE.CylinderGeometry(s*0.06, s*0.06, s*0.8, 8), wm);
+      leg.position.set(Math.cos(a)*s*0.35, -s*0.45, Math.sin(a)*s*0.35); g.add(leg); }
+    return { group:g, half:s*0.5, pick:s*0.55 }; },
+  tv(s){ const g = new THREE.Group();
+    const screen = bMesh(new THREE.BoxGeometry(s*1.5, s*0.95, s*0.12), mat(0x111417, {emissive:0x113355, emissiveIntensity:0.5}));
+    g.add(screen);
+    const stand = bMesh(new THREE.BoxGeometry(s*0.5, s*0.1, s*0.4), mat(0x222428)); stand.position.y = -s*0.55; g.add(stand);
+    return { group:g, half:s*0.55, pick:s*0.85 }; },
+  table(s){ const g = new THREE.Group(); const wm = mat(WOOD);
+    const top = bMesh(new THREE.BoxGeometry(s*1.7, s*0.14, s*1.1), wm); g.add(top);
+    for (const [x,z] of [[-0.72,-0.42],[0.72,-0.42],[-0.72,0.42],[0.72,0.42]]){
+      const leg = bMesh(new THREE.BoxGeometry(s*0.14, s*0.95, s*0.14), wm); leg.position.set(x*s, -s*0.5, z*s); g.add(leg); }
+    return { group:g, half:s*0.6, pick:s*0.95 }; },
+  couch(s){ const g = new THREE.Group(); const fm = mat(pick([0x556677,0x8e5b5b,0x5b7d5b,0x6d5b8e]));
+    g.add(bMesh(new THREE.BoxGeometry(s*2.2, s*0.5, s*1.0), fm));
+    const back = bMesh(new THREE.BoxGeometry(s*2.2, s*0.7, s*0.25), fm); back.position.set(0, s*0.4, -s*0.38); g.add(back);
+    for (const x of [-1.05, 1.05]){ const arm = bMesh(new THREE.BoxGeometry(s*0.25, s*0.55, s*1.0), fm); arm.position.set(x*s, s*0.1, 0); g.add(arm); }
+    return { group:g, half:s*0.6, pick:s*1.25 }; },
+  shelf(s){ const g = new THREE.Group(); const wm = mat(DARKWOOD);
+    g.add(bMesh(new THREE.BoxGeometry(s*1.4, s*2.2, s*0.5), wm));
+    for (let i=-1;i<=1;i++){ const sh = bMesh(new THREE.BoxGeometry(s*1.3, s*0.08, s*0.46), mat(WOOD)); sh.position.y = i*s*0.6; g.add(sh);
+      for (let j=0;j<3;j++){ const bk = bMesh(new THREE.BoxGeometry(s*0.18, s*0.5, s*0.36), mat(pick(palette)));
+        bk.position.set((j-1)*s*0.32, i*s*0.6 + s*0.3, 0); g.add(bk); } }
+    return { group:g, half:s*1.1, pick:s*1.45 }; },
+};
+
+function spawnItem(type, s){
+  const { group, half, pick:pr } = builders[type](s);
+  group.position.set(rnd(-WORLD, WORLD), half, rnd(-WORLD, WORLD));
+  group.rotation.y = rnd(0, Math.PI*2);
+  group.userData.pickRadius = pr;
+  scene.add(group);
+  junk.push(group);
+}
+
+function spawnMany(types, n, lo, hi){ for (let i=0;i<n;i++) spawnItem(pick(types), rnd(lo, hi)); }
+
+spawnMany(['book','mug','pencil','apple','toy'], 150, 0.6, 1.1);   // desk clutter
+spawnMany(['plant','box','stool','lamp'],         85, 1.2, 2.0);   // small furniture
+spawnMany(['chair','tv','table'],                 50, 2.0, 3.4);   // furniture
+spawnMany(['couch','table','shelf'],              26, 3.4, 5.5);   // big
+spawnMany(['shelf','couch'],                      12, 5.6, 9.0);   // room-sized
+
+// ---------- Streets ----------
+const roadMat = new THREE.MeshStandardMaterial({ color: 0x3a3b42, roughness: 0.95 });
+const lineMat = new THREE.MeshStandardMaterial({ color: 0xf2c94c, roughness: 0.6 });
+function road(horizontal, offset){
+  const w = 9, L = WORLD*2;
+  const r = new THREE.Mesh(horizontal ? new THREE.PlaneGeometry(L, w) : new THREE.PlaneGeometry(w, L), roadMat);
+  r.rotation.x = -Math.PI/2;
+  r.position.set(horizontal ? 0 : offset, 0.02, horizontal ? offset : 0);
+  r.receiveShadow = true;
+  scene.add(r);
+  const dashes = 26;
+  for (let i=0;i<dashes;i++){
+    const t = (i/dashes)*L - WORLD + 2;
+    const d = new THREE.Mesh(new THREE.PlaneGeometry(horizontal?2.6:0.4, horizontal?0.4:2.6), lineMat);
+    d.rotation.x = -Math.PI/2;
+    d.position.set(horizontal ? t : offset, 0.03, horizontal ? offset : t);
+    scene.add(d);
+  }
+}
+[-70,-23,23,70].forEach(o => road(false, o));   // vertical streets
+[-70,-23,23,70].forEach(o => road(true,  o));   // horizontal streets
+
+// ---------- People walking around ----------
+const people = [];
+const skinTones = [0xf1c27d,0xe0ac69,0xc68642,0x8d5524,0xffdbac];
+const shirtCols = [0xe74c3c,0x3498db,0x2ecc71,0xf1c40f,0x9b59b6,0xff7f9b,0x1abc9c,0xecf0f1];
+function makePerson(){
+  const s = rnd(0.95, 1.35);
+  const g = new THREE.Group();
+  const skin  = mat(pick(skinTones), { roughness:0.8 });
+  const shirt = mat(pick(shirtCols));
+  const pants = mat(pick([0x2c3e50,0x34495e,0x7f8c8d,0x4a3b2a]));
+  const legGeo = new THREE.CylinderGeometry(0.09*s, 0.08*s, 0.6*s, 8);
+  const legL = bMesh(legGeo, pants); legL.position.set(-0.12*s, 0.3*s, 0);
+  const legR = bMesh(legGeo, pants); legR.position.set( 0.12*s, 0.3*s, 0);
+  const torso = bMesh(new THREE.CylinderGeometry(0.17*s, 0.22*s, 0.6*s, 10), shirt); torso.position.y = 0.9*s;
+  const armGeo = new THREE.CylinderGeometry(0.06*s, 0.06*s, 0.55*s, 7);
+  const armL = bMesh(armGeo, shirt); armL.position.set(-0.28*s, 0.9*s, 0);
+  const armR = bMesh(armGeo, shirt); armR.position.set( 0.28*s, 0.9*s, 0);
+  const head = bMesh(new THREE.SphereGeometry(0.19*s, 14, 12), skin); head.position.y = 1.35*s;
+  g.add(legL, legR, torso, armL, armR, head);
+  g.position.set(rnd(-WORLD, WORLD), 0, rnd(-WORLD, WORLD));
+  const heading = rnd(0, Math.PI*2);
+  g.rotation.y = heading;
+  g.userData = { pickRadius: 0.42*s, s, heading, speed: rnd(2.5, 6), phase: rnd(0, 6.28),
+                 turnT: rnd(1.5, 4), legL, legR, armL, armR };
+  scene.add(g);
+  junk.push(g);     // absorbable like everything else
+  people.push(g);
+}
+for (let i=0;i<34;i++) makePerson();
+
+function updatePeople(dt){
+  const b = WORLD - 3;
+  for (const p of people){
+    if (p.parent !== scene) continue;   // already rolled up
+    const u = p.userData;
+    u.phase += dt * (4 + u.speed);
+    const sw = Math.sin(u.phase) * 0.7;            // leg/arm swing
+    u.legL.rotation.x = sw;  u.legR.rotation.x = -sw;
+    u.armL.rotation.x = -sw; u.armR.rotation.x = sw;
+    u.turnT -= dt;
+    if (u.turnT <= 0){ u.heading += rnd(-1, 1); u.turnT = rnd(1.5, 4); }
+    p.position.x += Math.sin(u.heading) * u.speed * dt;
+    p.position.z += Math.cos(u.heading) * u.speed * dt;
+    if (Math.abs(p.position.x) > b || Math.abs(p.position.z) > b){
+      u.heading = Math.atan2(-p.position.x, -p.position.z) + rnd(-0.4, 0.4);  // steer back inward
+      p.position.x = Math.max(-b, Math.min(b, p.position.x));
+      p.position.z = Math.max(-b, Math.min(b, p.position.z));
+    }
+    p.rotation.y = u.heading;
+    p.position.y = Math.abs(Math.sin(u.phase)) * 0.04 * u.s;   // little walking bob
+  }
+}
+
+// ---------- Input ----------
+const keys = {};
+addEventListener('keydown', e => { if (e.key === ' ') e.preventDefault(); keys[e.key.toLowerCase()] = true; });
+addEventListener('keyup',   e => { keys[e.key.toLowerCase()] = false; });
+
+// ---------- HUD ----------
+const sizeEl = document.getElementById('size');
+const countEl = document.getElementById('count');
+const toastEl = document.getElementById('toast');
+let picked = 0, toastTimer = 0;
+let nextMilestone = 1;
+function toast(msg){
+  toastEl.textContent = msg; toastEl.classList.add('show'); toastTimer = 1.6;
+}
+
+// ---------- Physics-ish state ----------
+const vel = new THREE.Vector3();       // ground-plane velocity (x,z)
+ballPivot.position.set(0, radius, 0);
+let camAngle = 0;                       // camera orbit follows movement direction
+let jumpV = 0, jumpH = 0;              // vertical velocity + height above the ground
+let jumpHeld = false;                  // so holding space doesn't auto-rejump
+
+// rolling: we rotate the whole pivot so stuck items tumble too
+const rollAxis = new THREE.Vector3();
+
+const clock = new THREE.Clock();
+
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+
+  // ----- movement input relative to camera -----
+  const accel = 18 + radius*3;   // gentle push -> picks up speed slowly
+  const forward = new THREE.Vector3(Math.sin(camAngle), 0, Math.cos(camAngle));
+  const right   = new THREE.Vector3(Math.cos(camAngle), 0, -Math.sin(camAngle));
+  const TURN = 0.5;   // how strongly left/right steers (lower = gentler turns)
+  const move = new THREE.Vector3();
+  if (keys['w'] || keys['arrowup'])    move.add(forward);
+  if (keys['s'] || keys['arrowdown'])  move.sub(forward);
+  if (move.lengthSq() > 0) move.normalize();
+  let strafe = 0;
+  if (keys['d'] || keys['arrowright']) strafe -= 1;   // reversed
+  if (keys['a'] || keys['arrowleft'])  strafe += 1;   // reversed
+  move.addScaledVector(right, strafe * TURN);
+
+  const hasInput = move.lengthSq() > 0;
+  if (hasInput){
+    vel.add(move.multiplyScalar(accel * dt));
+  }
+
+  // ----- jump (space): hop up and get a little speed kick -----
+  const GRAV = 36;
+  const grounded = jumpH <= 0.0001;
+  const spaceDown = keys[' '];
+  if (spaceDown && grounded && !jumpHeld){
+    jumpV = 7 + radius * 1.2;
+    jumpHeld = true;
+    if (vel.lengthSq() > 0.2) vel.multiplyScalar(1.3);          // boost current direction
+    else { vel.x += forward.x * 7; vel.z += forward.z * 7; }    // or nudge forward
+  }
+  if (!spaceDown) jumpHeld = false;
+  jumpV -= GRAV * dt;
+  jumpH += jumpV * dt;
+  if (jumpH < 0){ jumpH = 0; jumpV = 0; }
+  // friction: one weighty value, applied whether or not you're pushing.
+  // Lighter now -> the ball holds momentum and coasts a long way, like a car rolling to a stop.
+  const fricBase = Math.min(0.55, 0.42 + radius*0.02);
+  vel.multiplyScalar(Math.pow(fricBase, dt));
+  // clamp top speed (bigger = a bit faster overall but slower to feel weighty)
+  const maxSpeed = 64 + radius*6.8;   // 2x top speed
+  if (vel.length() > maxSpeed) vel.setLength(maxSpeed);
+
+  // ----- integrate position -----
+  ballPivot.position.x += vel.x * dt;
+  ballPivot.position.z += vel.z * dt;
+  // keep inside the world
+  const lim = WORLD - radius;
+  ballPivot.position.x = Math.max(-lim, Math.min(lim, ballPivot.position.x));
+  ballPivot.position.z = Math.max(-lim, Math.min(lim, ballPivot.position.z));
+  ballPivot.position.y = radius + jumpH;
+
+  // ----- rolling rotation -----
+  const speed = vel.length();
+  if (speed > 0.001){
+    // axis perpendicular to travel direction, in ground plane
+    rollAxis.set(vel.z, 0, -vel.x).normalize();
+    const angle = (speed * dt) / radius;
+    const q = new THREE.Quaternion().setFromAxisAngle(rollAxis, angle);
+    ballPivot.quaternion.premultiply(q);
+    // steer camera to trail behind movement
+    camAngle = Math.atan2(vel.x, vel.z);
+  }
+
+  // ----- people wander -----
+  updatePeople(dt);
+
+  // ----- pickups -----
+  const ballPos = ballPivot.position;
+  for (let i = junk.length - 1; i >= 0; i--){
+    const obj = junk[i];
+    const dx = obj.position.x - ballPos.x;
+    const dz = obj.position.z - ballPos.z;
+    const dist = Math.hypot(dx, dz);
+    const pr = obj.userData.pickRadius;
+    if (dist < radius + pr){
+      if (pr <= radius * 0.92){
+        // small enough -> absorb
+        absorb(obj);
+        junk.splice(i, 1);
+      } else {
+        // too big -> bounce off
+        const n = dist || 0.0001;
+        const nx = dx / n, nz = dz / n;          // surface normal (obj -> ball is -n)
+        const overlap = (radius + pr) - dist;
+        ballPos.x -= nx * overlap;               // push ball back out
+        ballPos.z -= nz * overlap;
+        const vn = vel.x * nx + vel.z * nz;      // velocity component into the object
+        if (vn > 0){                             // moving toward it -> reflect with bounce
+          vel.x -= 1.7 * vn * nx;
+          vel.z -= 1.7 * vn * nz;
+        }
+      }
+    }
+  }
+
+  // ----- camera follow (trailing, slightly above) -----
+  const camDist = 6 + radius * 4.2;
+  const camHeight = 3 + radius * 3.2;
+  const desired = new THREE.Vector3(
+    ballPos.x - Math.sin(camAngle) * camDist,
+    ballPos.y + camHeight,
+    ballPos.z - Math.cos(camAngle) * camDist
+  );
+  camera.position.lerp(desired, 1 - Math.pow(0.001, dt));
+  camera.lookAt(ballPos.x, ballPos.y + radius*0.5, ballPos.z);
+
+  // ----- HUD -----
+  sizeEl.textContent = 'Ø ' + (radius*2).toFixed(2) + ' m';
+  if (toastTimer > 0){ toastTimer -= dt; if (toastTimer <= 0) toastEl.classList.remove('show'); }
+
+  renderer.render(scene, camera);
+}
+
+function absorb(obj){
+  // reparent into the ball pivot, keeping world transform
+  ballPivot.worldToLocal(obj.position);                 // position into pivot space
+  obj.quaternion.premultiply(ballPivot.quaternion.clone().invert()); // orientation into pivot space
+  // pull it toward the surface a bit so it visually clumps
+  const dir = obj.position.clone().normalize();
+  const r = radius / core.scale.x; // current core is unit*scale; work in pivot units
+  obj.position.copy(dir.multiplyScalar(radius * 0.85 + Math.random()*radius*0.15));
+  ballPivot.add(obj);
+
+  // grow: add volume proportional to the object's size
+  const objVol = Math.pow(obj.userData.pickRadius, 3);
+  const newVol = Math.pow(radius, 3) + objVol * 0.6;
+  radius = Math.pow(newVol, 1/3);
+  updateBallScale();
+
+  picked++;
+  countEl.textContent = 'picked up ' + picked + ' thing' + (picked===1?'':'s');
+
+  // milestone toasts as the ball crosses diameter thresholds
+  const diam = radius*2;
+  if (diam >= nextMilestone){
+    const labels = [
+      [1, 'Pebble'], [2, 'Snowball'], [3.5, 'Boulder'],
+      [5, 'Wrecking ball'], [7, 'Building-sized'], [10, 'Planetoid'], [15, 'COSMIC']
+    ];
+    let label = null;
+    for (const [t, l] of labels){ if (diam >= t) label = l; }
+    if (label) toast(label + '!');
+    nextMilestone = Math.ceil(diam) + 1;
+  }
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+animate();
+</script>
+</body>
+</html>

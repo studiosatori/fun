@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(open /Users/clockiebox/fun/tiny-slider.html)",
+      "Bash(node -e ' *)",
+      "Bash(node --check /tmp/_check.js)",
+      "Bash(python3 -c ' *)",
+      "Bash(open -a \"Google Chrome\" /Users/clockiebox/fun/tiny-slider.html)"
+    ]
+  }
+}
