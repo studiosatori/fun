@@ -16,6 +16,8 @@
   #resources { display: flex; gap: 16px; margin-top: 10px; font-size: 15px; font-weight: 700; }
   #resources span { display: flex; align-items: center; gap: 5px; }
   #resources small { opacity: .6; font-weight: 500; font-size: 11px; }
+  .branchIcon { vertical-align: -3px; }
+  .branchIcon line { stroke: #a8703f; stroke-width: 2.6; stroke-linecap: round; }
 
   #bottomUI {
     position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
@@ -53,7 +55,7 @@
   <div id="title">Stone Age Colony</div>
   <div id="subtitle">step 3 — a villager who works</div>
   <div id="resources">
-    <span>🪵 <b id="resBranches">0</b></span>
+    <span><svg class="branchIcon" width="16" height="16" viewBox="0 0 20 20"><line x1="2" y1="13.2" x2="18" y2="6.8"/><line x1="6" y1="17.2" x2="14.8" y2="5.2"/></svg> <b id="resBranches">0</b></span>
     <span>🪨 <b id="resStone">0</b></span>
     <span>🔷 <b id="resFlint">0</b></span>
   </div>
@@ -65,7 +67,7 @@
     <button id="btnFireplace">🔥 Fireplace</button>
     <div class="gatherWrap">
       <div id="gatherMenu" class="hidden">
-        <button data-mode="gather-branches">🪵 Branches</button>
+        <button data-mode="gather-branches"><svg class="branchIcon" width="16" height="16" viewBox="0 0 20 20"><line x1="2" y1="13.2" x2="18" y2="6.8"/><line x1="6" y1="17.2" x2="14.8" y2="5.2"/></svg> Branches</button>
         <button data-mode="gather-stone">🪨 Stone</button>
         <button data-mode="gather-flint">🔷 Flint</button>
       </div>
@@ -225,7 +227,8 @@ let items = []; // { type: 'branches'|'stone'|'flint', tx, ty }
 function dropItemAt(tx, ty, type) {
   items.push({ type, tx, ty });
   const stocked = isStockpileTile(tx, ty);
-  spawnPopup(tx, ty, (stocked ? '+1 ' : 'dropped ') + ICONS[type], stocked ? '#8be08b' : '#cfcfcf');
+  const label = type === 'branches' ? '' : ICONS[type];
+  spawnPopup(tx, ty, (stocked ? '+1 ' : 'dropped ') + label, stocked ? '#8be08b' : '#cfcfcf');
 }
 
 function computeStockpileCounts() {
@@ -749,10 +752,14 @@ function drawVillager(px, py, s, ts) {
 
   if (villager.carrying) {
     ctx.save();
-    ctx.font = `${s * 0.4}px -apple-system, sans-serif`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(ICONS[villager.carrying], cx, cy - s * 0.42);
+    if (villager.carrying === 'branches') {
+      drawItemIcon('branches', cx, cy - s * 0.42, s * 0.22);
+    } else {
+      ctx.font = `${s * 0.4}px -apple-system, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(ICONS[villager.carrying], cx, cy - s * 0.42);
+    }
     ctx.restore();
   }
 }
@@ -766,13 +773,17 @@ function drawJobMarker(job, progress) {
   ctx.lineWidth = 2;
   ctx.strokeRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
   ctx.setLineDash([]);
-  ctx.font = `${tileSize * 0.4}px -apple-system, sans-serif`;
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillStyle = 'rgba(0,0,0,.55)';
-  ctx.fillText(JOB_ICON[job.type], px + tileSize / 2 + 1, py + tileSize * 0.34 + 1);
-  ctx.fillStyle = '#fff';
-  ctx.fillText(JOB_ICON[job.type], px + tileSize / 2, py + tileSize * 0.34);
+  if (job.type === 'gather-branches') {
+    drawItemIcon('branches', px + tileSize / 2, py + tileSize * 0.34, tileSize * 0.2);
+  } else {
+    ctx.font = `${tileSize * 0.4}px -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(0,0,0,.55)';
+    ctx.fillText(JOB_ICON[job.type], px + tileSize / 2 + 1, py + tileSize * 0.34 + 1);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(JOB_ICON[job.type], px + tileSize / 2, py + tileSize * 0.34);
+  }
   if (progress > 0) {
     const barW = tileSize * 0.72, barH = 5;
     const bx = px + (tileSize - barW) / 2, by = py + tileSize * 0.7;
