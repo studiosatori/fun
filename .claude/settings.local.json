@@ -5,7 +5,8 @@
       "Bash(node -e ' *)",
       "Bash(node --check /tmp/_check.js)",
       "Bash(python3 -c ' *)",
-      "Bash(open -a \"Google Chrome\" /Users/clockiebox/fun/tiny-slider.html)"
+      "Bash(open -a \"Google Chrome\" /Users/clockiebox/fun/tiny-slider.html)",
+      "mcp__Claude_Code_Remote__list_environments"
     ]
   }
 }
