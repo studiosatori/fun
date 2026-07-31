@@ -15,6 +15,7 @@
   #subtitle { font-size: 14px; opacity: .85; margin-top: 2px; }
   #resources { display: flex; gap: 16px; margin-top: 10px; font-size: 15px; font-weight: 700; }
   #resources span { display: flex; align-items: center; gap: 5px; }
+  #resources small { opacity: .6; font-weight: 500; font-size: 11px; }
 
   #bottomUI {
     position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
@@ -50,7 +51,7 @@
 
 <div id="ui">
   <div id="title">Stone Age Colony</div>
-  <div id="subtitle">step 2 — build &amp; gather</div>
+  <div id="subtitle">step 3 — a villager who works</div>
   <div id="resources">
     <span>🪵 <b id="resBranches">0</b></span>
     <span>🪨 <b id="resStone">0</b></span>
@@ -70,6 +71,7 @@
       </div>
       <button id="btnGather">🧺 Gather ▾</button>
     </div>
+    <button id="btnStockpile">📦 Stockpile</button>
   </div>
 </div>
 
@@ -152,7 +154,45 @@ function generateMap() {
 
 let grid = generateMap();
 
-// ---------- Entities (flint nodes scattered at world-gen, fireplaces placed by the player) ----------
+function isWalkable(tx, ty) {
+  if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return false;
+  return grid[ty][tx] !== TILE.WATER;
+}
+
+// 4-directional breadth-first search — the map is small (28x18) so this is
+// cheap enough to run on demand for every job assignment / stockpile lookup
+function findPath(sx, sy, tx, ty) {
+  if (sx === tx && sy === ty) return [];
+  if (!isWalkable(tx, ty)) return null;
+  const visited = Array.from({ length: ROWS }, () => new Array(COLS).fill(false));
+  visited[sy][sx] = true;
+  const prev = new Map();
+  const queue = [{ x: sx, y: sy }];
+  const dirs = [[1,0],[-1,0],[0,1],[0,-1]];
+  for (let qi = 0; qi < queue.length; qi++) {
+    const cur = queue[qi];
+    if (cur.x === tx && cur.y === ty) break;
+    for (const [dx, dy] of dirs) {
+      const nx = cur.x + dx, ny = cur.y + dy;
+      if (!isWalkable(nx, ny) || visited[ny][nx]) continue;
+      visited[ny][nx] = true;
+      prev.set(nx + ',' + ny, cur);
+      queue.push({ x: nx, y: ny });
+    }
+  }
+  if (!visited[ty][tx]) return null;
+  const path = [];
+  let cur = { x: tx, y: ty };
+  while (!(cur.x === sx && cur.y === sy)) {
+    path.push({ tx: cur.x, ty: cur.y });
+    cur = prev.get(cur.x + ',' + cur.y);
+    if (!cur) return null;
+  }
+  path.reverse();
+  return path;
+}
+
+// ---------- Entities (flint nodes scattered at world-gen, fireplaces built by the villager) ----------
 let entities = [];
 
 function scatterFlint(grid, count) {
@@ -175,7 +215,46 @@ function entityAt(tx, ty, type) {
   return entities.find(en => en.tx === tx && en.ty === ty && (!type || en.type === type));
 }
 
+// ---------- Stockpile zone ----------
+const stockpileTiles = new Set(); // "tx,ty" — instant to mark, no villager needed
+function isStockpileTile(tx, ty) { return stockpileTiles.has(tx + ',' + ty); }
+
+// ---------- Items on the ground (gathered resources, carried or dropped) ----------
+let items = []; // { type: 'branches'|'stone'|'flint', tx, ty }
+
+function dropItemAt(tx, ty, type) {
+  items.push({ type, tx, ty });
+  const stocked = isStockpileTile(tx, ty);
+  spawnPopup(tx, ty, (stocked ? '+1 ' : 'dropped ') + ICONS[type], stocked ? '#8be08b' : '#cfcfcf');
+}
+
+function computeStockpileCounts() {
+  const counts = { branches: 0, stone: 0, flint: 0 };
+  for (const it of items) if (isStockpileTile(it.tx, it.ty)) counts[it.type]++;
+  return counts;
+}
+
+function findNearestReachableStockpile(fromTx, fromTy) {
+  if (!stockpileTiles.size) return null;
+  const candidates = Array.from(stockpileTiles).map(key => {
+    const [x, y] = key.split(',').map(Number);
+    return { tx: x, ty: y };
+  });
+  candidates.sort((a, b) =>
+    ((a.tx - fromTx) ** 2 + (a.ty - fromTy) ** 2) - ((b.tx - fromTx) ** 2 + (b.ty - fromTy) ** 2)
+  );
+  for (const c of candidates) {
+    const path = findPath(fromTx, fromTy, c.tx, c.ty);
+    if (path) return { tx: c.tx, ty: c.ty, path };
+  }
+  return null;
+}
+
 // ---------- Villager ----------
+const ICONS = { branches: '🪵', stone: '🪨', flint: '🔷' };
+const JOB_ICON = { 'place-fireplace': '🔥', 'gather-branches': '🪵', 'gather-stone': '🪨', 'gather-flint': '🔷' };
+const WORK_DURATION = { 'place-fireplace': 3, 'gather-branches': 1.5, 'gather-stone': 1.5, 'gather-flint': 1.5 };
+
 // placed on the grass tile nearest the center of the map
 function findStartTile(grid) {
   const cx = Math.floor(COLS / 2), cy = Math.floor(ROWS / 2);
@@ -191,30 +270,128 @@ function findStartTile(grid) {
 }
 
 const [startX, startY] = findStartTile(grid);
-const villager = { tx: startX, ty: startY, name: 'Ama' };
+const villager = {
+  x: startX, y: startY, tx: startX, ty: startY,
+  path: [], state: 'idle', // idle | to-job | working | to-stockpile
+  job: null, workTimer: 0, workDuration: 0,
+  carrying: null, dropTile: null,
+  speed: 3, // tiles per second
+};
 
-// ---------- Resources & UI actions ----------
-const resources = { branches: 0, stone: 0, flint: 0 };
+let jobQueue = [];
+let nextJobId = 1;
+
+function isReserved(tx, ty, type) {
+  const sameSpot = j => j.type === type && j.tx === tx && j.ty === ty;
+  if (jobQueue.some(sameSpot)) return true;
+  if (villager.job && sameSpot(villager.job)) return true;
+  return false;
+}
+
+function updateVillager(dt) {
+  if (villager.state === 'idle') {
+    if (!jobQueue.length) return;
+    const job = jobQueue.shift();
+    const path = findPath(villager.tx, villager.ty, job.tx, job.ty);
+    if (!path) { spawnPopup(job.tx, job.ty, "can't reach", '#e05a4a'); return; }
+    villager.job = job;
+    villager.path = path;
+    villager.state = 'to-job';
+    return;
+  }
+  if (villager.state === 'to-job' || villager.state === 'to-stockpile') {
+    moveAlongPath(dt);
+    return;
+  }
+  if (villager.state === 'working') {
+    villager.workTimer += dt;
+    if (villager.workTimer >= villager.workDuration) completeCurrentJob();
+  }
+}
+
+function moveAlongPath(dt) {
+  if (!villager.path.length) { onArrive(); return; }
+  const next = villager.path[0];
+  const dx = next.tx - villager.x, dy = next.ty - villager.y;
+  const dist = Math.hypot(dx, dy);
+  const step = villager.speed * dt;
+  if (step >= dist || dist === 0) {
+    villager.x = next.tx; villager.y = next.ty;
+    villager.tx = next.tx; villager.ty = next.ty;
+    villager.path.shift();
+    if (!villager.path.length) onArrive();
+  } else {
+    villager.x += (dx / dist) * step;
+    villager.y += (dy / dist) * step;
+  }
+}
+
+function onArrive() {
+  if (villager.state === 'to-job') {
+    villager.state = 'working';
+    villager.workTimer = 0;
+    villager.workDuration = WORK_DURATION[villager.job.type];
+  } else if (villager.state === 'to-stockpile') {
+    dropItemAt(villager.dropTile.tx, villager.dropTile.ty, villager.carrying);
+    villager.carrying = null;
+    villager.dropTile = null;
+    villager.state = 'idle';
+  }
+}
+
+function completeCurrentJob() {
+  const job = villager.job;
+
+  if (job.type === 'place-fireplace') {
+    entities.push({ type: 'fireplace', tx: job.tx, ty: job.ty });
+    spawnPopup(job.tx, job.ty, 'fireplace built', '#ffd166');
+    villager.job = null;
+    villager.state = 'idle';
+    return;
+  }
+
+  const resType = job.type.slice('gather-'.length);
+  if (job.type === 'gather-flint') {
+    entities = entities.filter(en => !(en.tx === job.tx && en.ty === job.ty && en.type === 'flint'));
+  }
+
+  const dest = findNearestReachableStockpile(job.tx, job.ty);
+  villager.job = null;
+  if (dest) {
+    villager.carrying = resType;
+    villager.path = dest.path;
+    villager.dropTile = { tx: dest.tx, ty: dest.ty };
+    villager.state = 'to-stockpile';
+  } else {
+    dropItemAt(job.tx, job.ty, resType);
+    villager.state = 'idle';
+  }
+}
+
+// ---------- UI actions ----------
 const resourceEl = {
   branches: document.getElementById('resBranches'),
   stone: document.getElementById('resStone'),
   flint: document.getElementById('resFlint'),
 };
 
-let mode = null; // null | 'place-fireplace' | 'gather-branches' | 'gather-stone' | 'gather-flint'
+let mode = null; // null | 'place-fireplace' | 'gather-branches' | 'gather-stone' | 'gather-flint' | 'mark-stockpile'
 let hoverTile = null;
 let popups = []; // floating feedback text: { text, x, y, born, color }
+let isDragging = false, dragStart = null, dragCurrent = null;
 
 const btnFireplace = document.getElementById('btnFireplace');
 const btnGather = document.getElementById('btnGather');
+const btnStockpile = document.getElementById('btnStockpile');
 const gatherMenu = document.getElementById('gatherMenu');
 const modeHintEl = document.getElementById('modeHint');
 
 const MODE_HINTS = {
-  'place-fireplace': 'click a grass tile to build a fireplace',
-  'gather-branches': 'click a tree to gather branches',
-  'gather-stone': 'click a stone deposit to gather stone',
-  'gather-flint': 'click a flint node to gather flint',
+  'place-fireplace': 'click a grass tile to queue a fireplace',
+  'gather-branches': 'click a tree to queue gathering branches',
+  'gather-stone': 'click a stone deposit to queue gathering stone',
+  'gather-flint': 'click a flint node to queue gathering flint',
+  'mark-stockpile': 'drag across grass to mark a stockpile zone',
 };
 
 function setMode(newMode) {
@@ -224,12 +401,16 @@ function setMode(newMode) {
 
 function cancelMode() {
   mode = null;
+  isDragging = false;
+  dragStart = null;
+  dragCurrent = null;
   updateButtonStates();
-  gatherMenu.classList.add('hidden');
+  showGatherMenu(false);
 }
 
 function updateButtonStates() {
   btnFireplace.classList.toggle('active', mode === 'place-fireplace');
+  btnStockpile.classList.toggle('active', mode === 'mark-stockpile');
   btnGather.classList.toggle('active', mode !== null && mode.startsWith('gather-'));
   gatherMenu.querySelectorAll('button').forEach(b => {
     b.classList.toggle('active', b.dataset.mode === mode);
@@ -246,6 +427,11 @@ function showGatherMenu(show) {
 btnFireplace.addEventListener('click', () => {
   showGatherMenu(false);
   setMode('place-fireplace');
+});
+
+btnStockpile.addEventListener('click', () => {
+  showGatherMenu(false);
+  setMode('mark-stockpile');
 });
 
 btnGather.addEventListener('click', () => {
@@ -272,18 +458,13 @@ canvas.addEventListener('contextmenu', (e) => {
   cancelMode();
 });
 
-function updateResourceUI() {
-  resourceEl.branches.textContent = resources.branches;
-  resourceEl.stone.textContent = resources.stone;
-  resourceEl.flint.textContent = resources.flint;
-}
-
 function isValidTarget(tx, ty) {
   if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return false;
-  if (mode === 'place-fireplace') return grid[ty][tx] === TILE.GRASS && !entityAt(tx, ty);
+  if (mode === 'place-fireplace') return grid[ty][tx] === TILE.GRASS && !entityAt(tx, ty) && !isReserved(tx, ty, mode);
   if (mode === 'gather-branches') return grid[ty][tx] === TILE.FOREST;
   if (mode === 'gather-stone') return grid[ty][tx] === TILE.STONE;
-  if (mode === 'gather-flint') return !!entityAt(tx, ty, 'flint');
+  if (mode === 'gather-flint') return !!entityAt(tx, ty, 'flint') && !isReserved(tx, ty, mode);
+  if (mode === 'mark-stockpile') return grid[ty][tx] === TILE.GRASS;
   return false;
 }
 
@@ -298,34 +479,23 @@ function spawnPopup(tx, ty, text, color) {
 }
 
 function handleTileClick(tx, ty) {
-  if (!mode) return;
+  if (!mode || mode === 'mark-stockpile') return; // stockpile is drag-only
   if (!isValidTarget(tx, ty)) {
     spawnPopup(tx, ty, '✗', '#e05a4a');
     return;
   }
-  if (mode === 'place-fireplace') {
-    entities.push({ type: 'fireplace', tx, ty });
-    spawnPopup(tx, ty, 'fireplace built', '#ffd166');
-    return;
-  }
-  if (mode === 'gather-branches') {
-    resources.branches++;
-    updateResourceUI();
-    spawnPopup(tx, ty, '+1 🪵');
-    return;
-  }
-  if (mode === 'gather-stone') {
-    resources.stone++;
-    updateResourceUI();
-    spawnPopup(tx, ty, '+1 🪨');
-    return;
-  }
-  if (mode === 'gather-flint') {
-    resources.flint++;
-    updateResourceUI();
-    entities = entities.filter(en => !(en.tx === tx && en.ty === ty && en.type === 'flint'));
-    spawnPopup(tx, ty, '+1 🔷');
-    return;
+  jobQueue.push({ id: nextJobId++, type: mode, tx, ty });
+  spawnPopup(tx, ty, 'queued', 'rgba(255,255,255,.85)');
+}
+
+function applyStockpileDrag() {
+  if (!dragStart || !dragCurrent) return;
+  const x0 = Math.min(dragStart.tx, dragCurrent.tx), x1 = Math.max(dragStart.tx, dragCurrent.tx);
+  const y0 = Math.min(dragStart.ty, dragCurrent.ty), y1 = Math.max(dragStart.ty, dragCurrent.ty);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      if (grid[y][x] === TILE.GRASS) stockpileTiles.add(x + ',' + y);
+    }
   }
 }
 
@@ -367,10 +537,29 @@ function tileFromEvent(e) {
 canvas.addEventListener('mousemove', (e) => {
   const { tx, ty } = tileFromEvent(e);
   hoverTile = (tx >= 0 && ty >= 0 && tx < COLS && ty < ROWS) ? { tx, ty } : null;
+  if (isDragging && hoverTile) dragCurrent = hoverTile;
 });
 canvas.addEventListener('mouseleave', () => { hoverTile = null; });
 
+canvas.addEventListener('mousedown', (e) => {
+  if (mode !== 'mark-stockpile') return;
+  const t = tileFromEvent(e);
+  if (t.tx < 0 || t.ty < 0 || t.tx >= COLS || t.ty >= ROWS) return;
+  isDragging = true;
+  dragStart = t;
+  dragCurrent = t;
+});
+
+window.addEventListener('mouseup', () => {
+  if (!isDragging) return;
+  isDragging = false;
+  applyStockpileDrag();
+  dragStart = null;
+  dragCurrent = null;
+});
+
 canvas.addEventListener('click', (e) => {
+  if (mode === 'mark-stockpile') return; // handled by drag above
   const { tx, ty } = tileFromEvent(e);
   if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return;
   handleTileClick(tx, ty);
@@ -450,11 +639,64 @@ function drawFireplace(px, py, s, ts) {
   ctx.fill();
 }
 
-function drawVillager(px, py, s) {
-  const cx = px + s / 2, cy = py + s / 2;
+function drawItemIcon(type, cx, cy, r) {
+  if (type === 'branches') {
+    ctx.strokeStyle = '#7a4a24';
+    ctx.lineWidth = Math.max(1, r * 0.3);
+    ctx.beginPath();
+    ctx.moveTo(cx - r, cy + r * 0.4); ctx.lineTo(cx + r, cy - r * 0.4);
+    ctx.moveTo(cx - r * 0.5, cy + r * 0.9); ctx.lineTo(cx + r * 0.6, cy - r * 0.6);
+    ctx.stroke();
+  } else if (type === 'stone') {
+    ctx.fillStyle = '#948f80';
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, r, r * 0.75, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (type === 'flint') {
+    ctx.fillStyle = '#aebfc4';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - r); ctx.lineTo(cx + r * 0.8, cy + r * 0.3); ctx.lineTo(cx - r * 0.8, cy + r * 0.3);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function drawItemsLayer() {
+  const grouped = new Map();
+  for (const it of items) {
+    const key = it.tx + ',' + it.ty;
+    if (!grouped.has(key)) grouped.set(key, { branches: 0, stone: 0, flint: 0 });
+    grouped.get(key)[it.type]++;
+  }
+  const { offsetX, offsetY } = getOffsets();
+  for (const [key, counts] of grouped) {
+    const [tx, ty] = key.split(',').map(Number);
+    const px = offsetX + tx * tileSize, py = offsetY + ty * tileSize;
+    const stocked = isStockpileTile(tx, ty);
+    const types = Object.keys(counts).filter(t => counts[t] > 0);
+    types.forEach((type, i) => {
+      const ix = px + tileSize * (0.24 + i * 0.28);
+      const iy = py + tileSize * 0.76;
+      ctx.save();
+      ctx.globalAlpha = stocked ? 1 : 0.5;
+      drawItemIcon(type, ix, iy, tileSize * 0.16);
+      ctx.restore();
+      if (counts[type] > 1) {
+        ctx.font = `700 ${tileSize * 0.24}px -apple-system, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = stocked ? '#fff' : 'rgba(255,255,255,.65)';
+        ctx.fillText('×' + counts[type], ix, iy + tileSize * 0.34);
+      }
+    });
+  }
+}
+
+function drawVillager(px, py, s, ts) {
+  const bob = villager.state === 'working' ? Math.sin(ts / 120) * s * 0.03 : 0;
+  const cx = px + s / 2, cy = py + s / 2 + bob;
   ctx.fillStyle = 'rgba(0,0,0,.25)';
   ctx.beginPath();
-  ctx.ellipse(cx, cy + s * 0.28, s * 0.22, s * 0.09, 0, 0, Math.PI * 2);
+  ctx.ellipse(cx, py + s / 2 + s * 0.28, s * 0.22, s * 0.09, 0, 0, Math.PI * 2);
   ctx.fill();
   ctx.fillStyle = '#a8632f';
   ctx.beginPath();
@@ -467,9 +709,52 @@ function drawVillager(px, py, s) {
   ctx.strokeStyle = 'rgba(0,0,0,.3)';
   ctx.lineWidth = Math.max(1, s * 0.02);
   ctx.stroke();
+
+  if (villager.carrying) {
+    ctx.save();
+    ctx.font = `${s * 0.4}px -apple-system, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(ICONS[villager.carrying], cx, cy - s * 0.42);
+    ctx.restore();
+  }
 }
 
+function drawJobMarker(job, progress) {
+  const { offsetX, offsetY } = getOffsets();
+  const px = offsetX + job.tx * tileSize, py = offsetY + job.ty * tileSize;
+  ctx.save();
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = 'rgba(255,255,255,.85)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(px + 2, py + 2, tileSize - 4, tileSize - 4);
+  ctx.setLineDash([]);
+  ctx.font = `${tileSize * 0.4}px -apple-system, sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = 'rgba(0,0,0,.55)';
+  ctx.fillText(JOB_ICON[job.type], px + tileSize / 2 + 1, py + tileSize * 0.34 + 1);
+  ctx.fillStyle = '#fff';
+  ctx.fillText(JOB_ICON[job.type], px + tileSize / 2, py + tileSize * 0.34);
+  if (progress > 0) {
+    const barW = tileSize * 0.72, barH = 5;
+    const bx = px + (tileSize - barW) / 2, by = py + tileSize * 0.7;
+    ctx.fillStyle = 'rgba(0,0,0,.5)';
+    ctx.fillRect(bx, by, barW, barH);
+    ctx.fillStyle = '#8be08b';
+    ctx.fillRect(bx, by, barW * progress, barH);
+  }
+  ctx.restore();
+}
+
+let lastTs = null;
+
 function render(ts) {
+  if (lastTs === null) lastTs = ts;
+  const dt = Math.min((ts - lastTs) / 1000, 0.1);
+  lastTs = ts;
+  updateVillager(dt);
+
   popups = popups.filter(p => ts - p.born < 900);
 
   const { offsetX, offsetY } = getOffsets();
@@ -485,6 +770,15 @@ function render(ts) {
       ctx.fillStyle = TILE_COLOR[type];
       ctx.fillRect(px, py, tileSize + 1, tileSize + 1);
 
+      if (isStockpileTile(x, y)) {
+        ctx.fillStyle = 'rgba(240,210,120,.22)';
+        ctx.fillRect(px, py, tileSize + 1, tileSize + 1);
+        ctx.strokeStyle = 'rgba(240,210,120,.6)';
+        ctx.setLineDash([3, 3]);
+        ctx.strokeRect(px + 1, py + 1, tileSize - 2, tileSize - 2);
+        ctx.setLineDash([]);
+      }
+
       if (type === TILE.FOREST) drawTree(px, py, tileSize);
       if (type === TILE.STONE) drawStoneDeposit(px, py, tileSize);
     }
@@ -497,11 +791,19 @@ function render(ts) {
     if (en.type === 'fireplace') drawFireplace(px, py, tileSize, ts);
   }
 
-  const vpx = offsetX + villager.tx * tileSize;
-  const vpy = offsetY + villager.ty * tileSize;
-  drawVillager(vpx, vpy, tileSize);
+  drawItemsLayer();
 
-  if (mode && hoverTile) {
+  for (const job of jobQueue) drawJobMarker(job, 0);
+  if (villager.job) {
+    const progress = villager.state === 'working' ? villager.workTimer / villager.workDuration : 0;
+    drawJobMarker(villager.job, progress);
+  }
+
+  const vpx = offsetX + villager.x * tileSize;
+  const vpy = offsetY + villager.y * tileSize;
+  drawVillager(vpx, vpy, tileSize, ts);
+
+  if (mode && hoverTile && !(mode === 'mark-stockpile' && isDragging)) {
     const valid = isValidTarget(hoverTile.tx, hoverTile.ty);
     const px = offsetX + hoverTile.tx * tileSize;
     const py = offsetY + hoverTile.ty * tileSize;
@@ -512,20 +814,38 @@ function render(ts) {
     ctx.fillRect(px, py, tileSize, tileSize);
   }
 
+  if (mode === 'mark-stockpile' && isDragging && dragStart && dragCurrent) {
+    const x0 = Math.min(dragStart.tx, dragCurrent.tx), x1 = Math.max(dragStart.tx, dragCurrent.tx);
+    const y0 = Math.min(dragStart.ty, dragCurrent.ty), y1 = Math.max(dragStart.ty, dragCurrent.ty);
+    const px = offsetX + x0 * tileSize, py = offsetY + y0 * tileSize;
+    const w = (x1 - x0 + 1) * tileSize, h = (y1 - y0 + 1) * tileSize;
+    ctx.strokeStyle = 'rgba(255,255,255,.9)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 4]);
+    ctx.strokeRect(px + 1, py + 1, w - 2, h - 2);
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(255,255,255,.12)';
+    ctx.fillRect(px, py, w, h);
+  }
+
   for (const p of popups) {
     const age = ts - p.born;
     const alpha = 1 - age / 900;
     const y = p.y - (age / 900) * 26;
-    ctx.font = `${Math.max(13, tileSize * 0.42)}px -apple-system, system-ui, sans-serif`;
+    ctx.font = `${Math.max(13, tileSize * 0.4)}px -apple-system, system-ui, sans-serif`;
     ctx.textAlign = 'center';
     ctx.fillStyle = `rgba(0,0,0,${alpha * 0.5})`;
     ctx.fillText(p.text, p.x + 1, y + 2);
-    ctx.fillStyle = p.color.startsWith('rgba') ? p.color : p.color;
     ctx.globalAlpha = alpha;
     ctx.fillStyle = p.color;
     ctx.fillText(p.text, p.x, y);
     ctx.globalAlpha = 1;
   }
+
+  const counts = computeStockpileCounts();
+  resourceEl.branches.textContent = counts.branches;
+  resourceEl.stone.textContent = counts.stone;
+  resourceEl.flint.textContent = counts.flint;
 
   requestAnimationFrame(render);
 }
