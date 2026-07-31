@@ -13,20 +13,65 @@
   }
   #title { font-size: 22px; font-weight: 800; letter-spacing: .5px; }
   #subtitle { font-size: 14px; opacity: .85; margin-top: 2px; }
-  #hint {
-    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%);
-    color: #fff; text-shadow: 0 2px 4px rgba(0,0,0,.5); font-size: 14px; opacity: .85;
-    pointer-events: none; user-select: none; text-align: center;
+  #resources { display: flex; gap: 16px; margin-top: 10px; font-size: 15px; font-weight: 700; }
+  #resources span { display: flex; align-items: center; gap: 5px; }
+
+  #bottomUI {
+    position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%);
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+    pointer-events: none;
   }
+  #modeHint {
+    color: #fff; text-shadow: 0 2px 4px rgba(0,0,0,.5); font-size: 14px; opacity: .9;
+    user-select: none; text-align: center;
+  }
+  #actionbar { display: flex; gap: 10px; pointer-events: auto; }
+  .gatherWrap { position: relative; }
+  #actionbar button {
+    background: rgba(20,18,14,.85); color: #f2ead9; border: 2px solid rgba(255,255,255,.15);
+    border-radius: 10px; padding: 10px 16px; font-size: 15px; font-weight: 700;
+    cursor: pointer; user-select: none; transition: transform .08s, background .15s, border-color .15s;
+    white-space: nowrap;
+  }
+  #actionbar button:hover { background: rgba(45,40,32,.9); border-color: rgba(255,255,255,.35); }
+  #actionbar button:active { transform: scale(.96); }
+  #actionbar button.active { background: #8a5a2b; border-color: #f2c265; }
+  #actionbar button:focus-visible { outline: 2px solid #f2c265; outline-offset: 2px; }
+
+  #gatherMenu {
+    position: absolute; bottom: calc(100% + 10px); left: 50%; transform: translateX(-50%);
+    display: flex; gap: 8px;
+  }
+  #gatherMenu.hidden { display: none; }
 </style>
 </head>
 <body>
 <canvas id="game"></canvas>
+
 <div id="ui">
   <div id="title">Stone Age Colony</div>
-  <div id="subtitle">step 1 — the world &amp; your first villager</div>
+  <div id="subtitle">step 2 — build &amp; gather</div>
+  <div id="resources">
+    <span>🪵 <b id="resBranches">0</b></span>
+    <span>🪨 <b id="resStone">0</b></span>
+    <span>🔷 <b id="resFlint">0</b></span>
+  </div>
 </div>
-<div id="hint">just looking for now — nothing moves yet</div>
+
+<div id="bottomUI">
+  <div id="modeHint">choose an action below</div>
+  <div id="actionbar">
+    <button id="btnFireplace">🔥 Fireplace</button>
+    <div class="gatherWrap">
+      <div id="gatherMenu" class="hidden">
+        <button data-mode="gather-branches">🪵 Branches</button>
+        <button data-mode="gather-stone">🪨 Stone</button>
+        <button data-mode="gather-flint">🔷 Flint</button>
+      </div>
+      <button id="btnGather">🧺 Gather ▾</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const canvas = document.getElementById('game');
@@ -107,6 +152,29 @@ function generateMap() {
 
 let grid = generateMap();
 
+// ---------- Entities (flint nodes scattered at world-gen, fireplaces placed by the player) ----------
+let entities = [];
+
+function scatterFlint(grid, count) {
+  const spots = [];
+  let attempts = 0;
+  while (spots.length < count && attempts < 500) {
+    attempts++;
+    const x = Math.floor(Math.random() * COLS);
+    const y = Math.floor(Math.random() * ROWS);
+    if (grid[y][x] !== TILE.GRASS) continue;
+    if (spots.some(s => s.tx === x && s.ty === y)) continue;
+    spots.push({ type: 'flint', tx: x, ty: y });
+  }
+  return spots;
+}
+
+entities.push(...scatterFlint(grid, 9 + Math.floor(Math.random() * 5)));
+
+function entityAt(tx, ty, type) {
+  return entities.find(en => en.tx === tx && en.ty === ty && (!type || en.type === type));
+}
+
 // ---------- Villager ----------
 // placed on the grass tile nearest the center of the map
 function findStartTile(grid) {
@@ -125,8 +193,151 @@ function findStartTile(grid) {
 const [startX, startY] = findStartTile(grid);
 const villager = { tx: startX, ty: startY, name: 'Ama' };
 
+// ---------- Resources & UI actions ----------
+const resources = { branches: 0, stone: 0, flint: 0 };
+const resourceEl = {
+  branches: document.getElementById('resBranches'),
+  stone: document.getElementById('resStone'),
+  flint: document.getElementById('resFlint'),
+};
+
+let mode = null; // null | 'place-fireplace' | 'gather-branches' | 'gather-stone' | 'gather-flint'
+let hoverTile = null;
+let popups = []; // floating feedback text: { text, x, y, born, color }
+
+const btnFireplace = document.getElementById('btnFireplace');
+const btnGather = document.getElementById('btnGather');
+const gatherMenu = document.getElementById('gatherMenu');
+const modeHintEl = document.getElementById('modeHint');
+
+const MODE_HINTS = {
+  'place-fireplace': 'click a grass tile to build a fireplace',
+  'gather-branches': 'click a tree to gather branches',
+  'gather-stone': 'click a stone deposit to gather stone',
+  'gather-flint': 'click a flint node to gather flint',
+};
+
+function setMode(newMode) {
+  mode = (mode === newMode) ? null : newMode;
+  updateButtonStates();
+}
+
+function cancelMode() {
+  mode = null;
+  updateButtonStates();
+  gatherMenu.classList.add('hidden');
+}
+
+function updateButtonStates() {
+  btnFireplace.classList.toggle('active', mode === 'place-fireplace');
+  btnGather.classList.toggle('active', mode !== null && mode.startsWith('gather-'));
+  gatherMenu.querySelectorAll('button').forEach(b => {
+    b.classList.toggle('active', b.dataset.mode === mode);
+  });
+  modeHintEl.textContent = MODE_HINTS[mode] || 'choose an action below';
+  canvas.style.cursor = mode ? 'pointer' : 'default';
+}
+
+function showGatherMenu(show) {
+  gatherMenu.classList.toggle('hidden', !show);
+  modeHintEl.style.visibility = show ? 'hidden' : 'visible';
+}
+
+btnFireplace.addEventListener('click', () => {
+  showGatherMenu(false);
+  setMode('place-fireplace');
+});
+
+btnGather.addEventListener('click', () => {
+  showGatherMenu(gatherMenu.classList.contains('hidden'));
+});
+
+gatherMenu.querySelectorAll('button').forEach(b => {
+  b.addEventListener('click', () => {
+    setMode(b.dataset.mode);
+    showGatherMenu(false);
+  });
+});
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.gatherWrap')) showGatherMenu(false);
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') cancelMode();
+});
+
+canvas.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  cancelMode();
+});
+
+function updateResourceUI() {
+  resourceEl.branches.textContent = resources.branches;
+  resourceEl.stone.textContent = resources.stone;
+  resourceEl.flint.textContent = resources.flint;
+}
+
+function isValidTarget(tx, ty) {
+  if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return false;
+  if (mode === 'place-fireplace') return grid[ty][tx] === TILE.GRASS && !entityAt(tx, ty);
+  if (mode === 'gather-branches') return grid[ty][tx] === TILE.FOREST;
+  if (mode === 'gather-stone') return grid[ty][tx] === TILE.STONE;
+  if (mode === 'gather-flint') return !!entityAt(tx, ty, 'flint');
+  return false;
+}
+
+function spawnPopup(tx, ty, text, color) {
+  const { offsetX, offsetY } = getOffsets();
+  popups.push({
+    text, color: color || '#fff',
+    x: offsetX + tx * tileSize + tileSize / 2,
+    y: offsetY + ty * tileSize + tileSize / 2,
+    born: performance.now(),
+  });
+}
+
+function handleTileClick(tx, ty) {
+  if (!mode) return;
+  if (!isValidTarget(tx, ty)) {
+    spawnPopup(tx, ty, '✗', '#e05a4a');
+    return;
+  }
+  if (mode === 'place-fireplace') {
+    entities.push({ type: 'fireplace', tx, ty });
+    spawnPopup(tx, ty, 'fireplace built', '#ffd166');
+    return;
+  }
+  if (mode === 'gather-branches') {
+    resources.branches++;
+    updateResourceUI();
+    spawnPopup(tx, ty, '+1 🪵');
+    return;
+  }
+  if (mode === 'gather-stone') {
+    resources.stone++;
+    updateResourceUI();
+    spawnPopup(tx, ty, '+1 🪨');
+    return;
+  }
+  if (mode === 'gather-flint') {
+    resources.flint++;
+    updateResourceUI();
+    entities = entities.filter(en => !(en.tx === tx && en.ty === ty && en.type === 'flint'));
+    spawnPopup(tx, ty, '+1 🔷');
+    return;
+  }
+}
+
 // ---------- Rendering ----------
 let tileSize = 32;
+
+function getOffsets() {
+  return {
+    offsetX: (canvas.width - tileSize * COLS) / 2,
+    offsetY: (canvas.height - tileSize * ROWS) / 2,
+  };
+}
 
 function resize() {
   canvas.width = window.innerWidth;
@@ -135,6 +346,35 @@ function resize() {
 }
 window.addEventListener('resize', resize);
 resize();
+
+function canvasPosFromEvent(e) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - rect.left) * (canvas.width / rect.width),
+    y: (e.clientY - rect.top) * (canvas.height / rect.height),
+  };
+}
+
+function tileFromEvent(e) {
+  const { offsetX, offsetY } = getOffsets();
+  const pos = canvasPosFromEvent(e);
+  return {
+    tx: Math.floor((pos.x - offsetX) / tileSize),
+    ty: Math.floor((pos.y - offsetY) / tileSize),
+  };
+}
+
+canvas.addEventListener('mousemove', (e) => {
+  const { tx, ty } = tileFromEvent(e);
+  hoverTile = (tx >= 0 && ty >= 0 && tx < COLS && ty < ROWS) ? { tx, ty } : null;
+});
+canvas.addEventListener('mouseleave', () => { hoverTile = null; });
+
+canvas.addEventListener('click', (e) => {
+  const { tx, ty } = tileFromEvent(e);
+  if (tx < 0 || ty < 0 || tx >= COLS || ty >= ROWS) return;
+  handleTileClick(tx, ty);
+});
 
 function drawTree(px, py, s) {
   ctx.fillStyle = '#2e4d1f';
@@ -156,19 +396,70 @@ function drawStoneDeposit(px, py, s) {
   ctx.fill();
 }
 
+function drawFlint(px, py, s) {
+  const cx = px + s * 0.5, cy = py + s * 0.55;
+  ctx.fillStyle = '#aebfc4';
+  ctx.beginPath();
+  ctx.moveTo(cx - s * 0.12, cy + s * 0.06);
+  ctx.lineTo(cx - s * 0.02, cy - s * 0.1);
+  ctx.lineTo(cx + s * 0.1, cy + s * 0.02);
+  ctx.lineTo(cx + s * 0.02, cy + s * 0.12);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#7f9aa1';
+  ctx.beginPath();
+  ctx.moveTo(cx + s * 0.02, cy - s * 0.02);
+  ctx.lineTo(cx + s * 0.14, cy - s * 0.08);
+  ctx.lineTo(cx + s * 0.16, cy + s * 0.04);
+  ctx.lineTo(cx + s * 0.06, cy + s * 0.08);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.7)';
+  ctx.beginPath();
+  ctx.arc(cx - s * 0.04, cy - s * 0.04, s * 0.02, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawFireplace(px, py, s, ts) {
+  const cx = px + s / 2, cy = py + s / 2;
+  ctx.fillStyle = '#6b675c';
+  for (let i = 0; i < 6; i++) {
+    const ang = (i / 6) * Math.PI * 2;
+    const rx = cx + Math.cos(ang) * s * 0.28;
+    const ry = cy + Math.sin(ang) * s * 0.28 * 0.7;
+    ctx.beginPath();
+    ctx.ellipse(rx, ry, s * 0.09, s * 0.07, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = '#3a352c';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy, s * 0.2, s * 0.14, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const flicker = 0.85 + Math.sin(ts / 150 + px) * 0.15;
+  ctx.fillStyle = '#e8862f';
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - s * 0.28 * flicker);
+  ctx.quadraticCurveTo(cx + s * 0.12, cy - s * 0.05, cx + s * 0.06, cy + s * 0.05);
+  ctx.quadraticCurveTo(cx, cy + s * 0.1, cx - s * 0.06, cy + s * 0.05);
+  ctx.quadraticCurveTo(cx - s * 0.12, cy - s * 0.05, cx, cy - s * 0.28 * flicker);
+  ctx.fill();
+  ctx.fillStyle = '#ffd166';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - s * 0.03, s * 0.05 * flicker, s * 0.09 * flicker, 0, 0, Math.PI * 2);
+  ctx.fill();
+}
+
 function drawVillager(px, py, s) {
   const cx = px + s / 2, cy = py + s / 2;
-  // simple shadow
   ctx.fillStyle = 'rgba(0,0,0,.25)';
   ctx.beginPath();
   ctx.ellipse(cx, cy + s * 0.28, s * 0.22, s * 0.09, 0, 0, Math.PI * 2);
   ctx.fill();
-  // loincloth / body
   ctx.fillStyle = '#a8632f';
   ctx.beginPath();
   ctx.ellipse(cx, cy + s * 0.1, s * 0.16, s * 0.2, 0, 0, Math.PI * 2);
   ctx.fill();
-  // head
   ctx.fillStyle = '#c98a52';
   ctx.beginPath();
   ctx.arc(cx, cy - s * 0.15, s * 0.14, 0, Math.PI * 2);
@@ -178,9 +469,10 @@ function drawVillager(px, py, s) {
   ctx.stroke();
 }
 
-function render() {
-  const offsetX = (canvas.width - tileSize * COLS) / 2;
-  const offsetY = (canvas.height - tileSize * ROWS) / 2;
+function render(ts) {
+  popups = popups.filter(p => ts - p.born < 900);
+
+  const { offsetX, offsetY } = getOffsets();
 
   ctx.fillStyle = '#1c1c17';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
@@ -198,14 +490,48 @@ function render() {
     }
   }
 
+  for (const en of entities) {
+    const px = offsetX + en.tx * tileSize;
+    const py = offsetY + en.ty * tileSize;
+    if (en.type === 'flint') drawFlint(px, py, tileSize);
+    if (en.type === 'fireplace') drawFireplace(px, py, tileSize, ts);
+  }
+
   const vpx = offsetX + villager.tx * tileSize;
   const vpy = offsetY + villager.ty * tileSize;
   drawVillager(vpx, vpy, tileSize);
 
+  if (mode && hoverTile) {
+    const valid = isValidTarget(hoverTile.tx, hoverTile.ty);
+    const px = offsetX + hoverTile.tx * tileSize;
+    const py = offsetY + hoverTile.ty * tileSize;
+    ctx.strokeStyle = valid ? 'rgba(120,220,120,.9)' : 'rgba(220,90,70,.9)';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(px + 1.5, py + 1.5, tileSize - 3, tileSize - 3);
+    ctx.fillStyle = valid ? 'rgba(120,220,120,.15)' : 'rgba(220,90,70,.12)';
+    ctx.fillRect(px, py, tileSize, tileSize);
+  }
+
+  for (const p of popups) {
+    const age = ts - p.born;
+    const alpha = 1 - age / 900;
+    const y = p.y - (age / 900) * 26;
+    ctx.font = `${Math.max(13, tileSize * 0.42)}px -apple-system, system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = `rgba(0,0,0,${alpha * 0.5})`;
+    ctx.fillText(p.text, p.x + 1, y + 2);
+    ctx.fillStyle = p.color.startsWith('rgba') ? p.color : p.color;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = p.color;
+    ctx.fillText(p.text, p.x, y);
+    ctx.globalAlpha = 1;
+  }
+
   requestAnimationFrame(render);
 }
 
-render();
+updateButtonStates();
+requestAnimationFrame(render);
 </script>
 </body>
 </html>
