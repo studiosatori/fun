@@ -275,7 +275,7 @@ function findNearestReachableStockpile(fromTx, fromTy) {
 // ---------- Villager ----------
 const ICONS = { branches: '🪵', stone: '🪨', flint: '🔷' };
 const JOB_ICON = { 'place-fireplace': '🔥', 'gather-branches': '🪵', 'gather-stone': '🪨', 'gather-flint': '🔷' };
-const WORK_DURATION = { 'place-fireplace': 3, 'gather-branches': 1.5, 'gather-stone': 1.5, 'gather-flint': 1.5 };
+const WORK_DURATION = { 'place-fireplace': 3, 'gather-branches': 3, 'gather-stone': 3, 'gather-flint': 3 };
 
 // placed on the grass tile nearest the center of the map
 function findStartTile(grid) {
@@ -297,7 +297,7 @@ const villager = {
   path: [], state: 'idle', // idle | to-job | working | to-stockpile
   job: null, workTimer: 0, workDuration: 0,
   carrying: null, dropTile: null,
-  speed: 3, // tiles per second
+  speed: 1.5, // tiles per second
 };
 
 let jobQueue = [];
