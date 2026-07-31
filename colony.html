@@ -234,6 +234,28 @@ function computeStockpileCounts() {
   return counts;
 }
 
+const BUILD_COSTS = {
+  'place-fireplace': { branches: 5, flint: 1 },
+};
+
+function costText(cost) {
+  return Object.entries(cost).map(([type, amt]) => amt + ICONS[type]).join(' ');
+}
+
+function canAfford(cost) {
+  const counts = computeStockpileCounts();
+  return Object.entries(cost).every(([type, amt]) => counts[type] >= amt);
+}
+
+// removes `amount` stockpiled items of `type`, oldest first
+function consumeStockpileItems(type, amount) {
+  let left = amount;
+  items = items.filter(it => {
+    if (left > 0 && it.type === type && isStockpileTile(it.tx, it.ty)) { left--; return false; }
+    return true;
+  });
+}
+
 function findNearestReachableStockpile(fromTx, fromTy) {
   if (!stockpileTiles.size) return null;
   const candidates = Array.from(stockpileTiles).map(key => {
@@ -394,6 +416,11 @@ const MODE_HINTS = {
   'mark-stockpile': 'drag across grass to mark a stockpile zone',
 };
 
+function modeHintText() {
+  if (mode === 'place-fireplace') return MODE_HINTS[mode] + ' — costs ' + costText(BUILD_COSTS[mode]);
+  return MODE_HINTS[mode] || 'choose an action below';
+}
+
 function setMode(newMode) {
   mode = (mode === newMode) ? null : newMode;
   updateButtonStates();
@@ -415,7 +442,7 @@ function updateButtonStates() {
   gatherMenu.querySelectorAll('button').forEach(b => {
     b.classList.toggle('active', b.dataset.mode === mode);
   });
-  modeHintEl.textContent = MODE_HINTS[mode] || 'choose an action below';
+  modeHintEl.textContent = modeHintText();
   canvas.style.cursor = mode ? 'pointer' : 'default';
 }
 
@@ -480,10 +507,17 @@ function spawnPopup(tx, ty, text, color) {
 
 function handleTileClick(tx, ty) {
   if (!mode || mode === 'mark-stockpile') return; // stockpile is drag-only
-  if (!isValidTarget(tx, ty)) {
-    spawnPopup(tx, ty, '✗', '#e05a4a');
-    return;
+  if (!isValidTarget(tx, ty)) return; // clicking empty/invalid space does nothing
+
+  const cost = BUILD_COSTS[mode];
+  if (cost) {
+    if (!canAfford(cost)) {
+      spawnPopup(tx, ty, 'need ' + costText(cost), '#e05a4a');
+      return;
+    }
+    Object.entries(cost).forEach(([type, amt]) => consumeStockpileItems(type, amt));
   }
+
   jobQueue.push({ id: nextJobId++, type: mode, tx, ty });
   spawnPopup(tx, ty, 'queued', 'rgba(255,255,255,.85)');
 }
@@ -509,10 +543,13 @@ function getOffsets() {
   };
 }
 
+const ZOOM = 1.25;
+
 function resize() {
   canvas.width = window.innerWidth;
   canvas.height = window.innerHeight;
-  tileSize = Math.floor(Math.min(canvas.width / COLS, canvas.height / ROWS));
+  const fitSize = Math.min(canvas.width / COLS, canvas.height / ROWS);
+  tileSize = Math.floor(fitSize * ZOOM);
 }
 window.addEventListener('resize', resize);
 resize();
